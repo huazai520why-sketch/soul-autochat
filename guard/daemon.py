@@ -757,8 +757,22 @@ def cycle(a, dev, db, st, dry_run=False):
             _z = int(st.get("pending_zero_rounds", 0) or 0) + 1
             st["pending_zero_rounds"] = _z
             if _z >= PENDING_ZERO_MAX:
-                log.warning("连续 %d 轮一个都没回成（回复侧失效）→ 闸门放行匹配，"
-                            "先让匹配带来新会话", _z)
+                # 🔴 2026-11-29 晨修（§83，P2 噪声）：§81 加了 0-6 点「只回复」窗口后，
+                #   该时段匹配/唤醒本来就不跑，这里的「回复侧失效→放行匹配」既告不准
+                #   文案也不成立（窗口判定随后会否决）——实测昨晚窗口内空烧告警 370 次/
+                #   最大连轮 200，全是预期空转。非主动开场时段降级 INFO 并注明预期；
+                #   窗口外（06-24）保持原 WARNING——那才是真的回复侧失效。
+                _h_bj2 = datetime.now(_BJ_TZ).hour
+                _olo = int(os.environ.get("SOUL_MATCH_OPEN_START", "6") or 0)
+                _ohi = int(os.environ.get("SOUL_MATCH_OPEN_END", "24") or 24)
+                _in_ow = ((_olo <= _h_bj2 < _ohi) if _olo <= _ohi
+                          else (_h_bj2 >= _olo or _h_bj2 < _ohi))
+                if not _in_ow:
+                    log.info("连续 %d 轮无回复（北京 %02d 点非主动开场时段，"
+                             "匹配/唤醒按 §81 本就不跑，属预期空转）→ 维持只回复", _z, _h_bj2)
+                else:
+                    log.warning("连续 %d 轮一个都没回成（回复侧失效）→ 闸门放行匹配，"
+                                "先让匹配带来新会话", _z)
     except Exception as _e:
         log.debug("空烧计数更新失败（不阻断）: %r", _e)
 
