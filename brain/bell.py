@@ -49,9 +49,16 @@ BELL_HINTS = ("奇遇铃", "同城奇遇", "关闭弹窗")
 #   为什么必须做：这条链路是**奇遇铃的一部分**，而用户口径「奇遇铃全局最高优先级」。
 #   原来 bell.is_bell 只认弹窗里的「立即私聊」按钮，对「稍后再聊」列表完全无感
 #   ⇒ 3 个已经送到嘴边的人一直没人理（实测列表里 3 行，时间 10:26 / 09:53 / 09:48）。
-BELL_LIST_HINTS = ("奇遇铃-稍后再聊", "更多奇遇")
-BELL_ROW_TAGS = ("同城奇遇", "同城的他，去打个招呼")
+# 🔴 2026-12-02 实测：新版列表页右上已无「更多奇遇」，旧的「标题+更多奇遇」双命中
+#   恒为 False → 明明进了页面也判「不是稍后再聊页」，铃链路彻底空转。
+#   改为「标题必须命中 + 列表页独有特征（提示语或行标签）」，
+#   会话列表里的入口行只有「标题 + 有新朋友等你…」，不会被误判成列表页。
+BELL_LIST_HINTS = ("奇遇铃-稍后再聊",)
+BELL_LIST_HINT2 = ("仅保留最近3天", "更多奇遇")
+# 行标签：新版新增「你们距离很近哦」（实测 12-02），不认它就会把标签当昵称
+BELL_ROW_TAGS = ("同城奇遇", "同城的他，去打个招呼", "你们距离很近哦")
 BELL_LIST_SKIP = ("奇遇铃-稍后再聊", "更多奇遇", "头像", "关闭弹窗",
+                   "立即匹配", "立即私聊", "更多奇遇",
                   "仅保留最近3天你直接关闭的用户哦")
 
 # 2026-11-13 用户口径：奇遇铃里的人要尽量清空，不再卡死在 3 人/天。
@@ -515,7 +522,34 @@ def open_list(actor, max_scrolls=4):
 
     if node is None:
         return False, "会话列表没有「奇遇铃-稍后再聊」入口"
-    log.info("🔔 会话列表发现「奇遇铃-稍后再聊」→ 点进去")
+
+    # 🔴 2026-12-02（P0 误触：铃链路两天零产出，bell.log 实证）
+    #   这一行经常贴在列表最底部：文本 bounds=(160,1508,380,1549)，中心 (270,1528)。
+    #   而底栏 tab 的触控区从 y≈1526 就开始了：
+    #     「广场」tab 文字 (238,1536,302,1580) + 右上红点 (286,1526,320,1560)
+    #   tap_node 按文本中心点 (270,1528) → **实际命中的是底栏「广场」tab**
+    #   → 页面切到广场 → is_bell_list=False → 返回失败
+    #   → 45 秒后再来一遍，形成死循环。12-01 09:14 之后再没发出过一条铃消息。
+    #   修法：入口贴底时先上滑把它带离底栏；仍不安全就宁可不点（绝不冒险误触 tab）。
+    _guard = 0
+    while node is not None and node.bounds[3] > 1450 and _guard < 3:
+        log.info("铃入口贴底 %s（中心 %d 落在底栏触控区）→ 上滑后重点",
+                 node.bounds, node.center[1])
+        try:
+            actor.hand.swipe(450, 900, 450, 600, duration=0.25, settle=0.9)
+        except Exception:
+            break
+        snap = actor.snap(force=True)
+        node = _find_list_entry(snap)
+        _guard += 1
+    if node is None:
+        return False, "上滑后铃入口消失"
+    if node.center[1] > 1470:
+        log.warning("铃入口仍在底部危险区 %s（中心 %d）→ 本轮放弃，不冒险点",
+                    node.bounds, node.center[1])
+        return False, "铃入口位置过低，放弃点击"
+
+    log.info("🔔 会话列表发现「奇遇铃-稍后再聊」→ 点进去 %s", node.bounds)
     actor.hand.tap_node(node, settle=2.5)
     s2 = actor.snap(force=True)
     if not is_bell_list(s2):
@@ -548,7 +582,12 @@ def is_bell_list(snap):
         txt = " ".join(snap.texts())
     except Exception:
         return False
-    return all(k in txt for k in BELL_LIST_HINTS)
+    if not all(k in txt for k in BELL_LIST_HINTS):
+        return False
+    # 2026-12-02：新版没有「更多奇遇」→ 用提示语或行标签兜底
+    if any(k in txt for k in BELL_LIST_HINT2):
+        return True
+    return any(t in txt for t in BELL_ROW_TAGS)
 
 
 def bell_list_rows(snap):
@@ -569,7 +608,11 @@ def bell_list_rows(snap):
              and not any(t in n.text for t in BELL_ROW_TAGS)
              and 150 <= n.bounds[0] <= 400
              and 2 <= len(n.text.strip()) <= 16
-             and n.bounds[3] - n.bounds[1] < 60]
+             and n.bounds[3] - n.bounds[1] < 60
+             # 🔴 2026-12-02：底部「立即匹配」按钮 x=391 / cy=1539 也满足上面所有条件，
+             #   被当成第 7 个人。真实行 cy 在 260~1020（间距 152px），
+             #   底栏从 y≈1400 起，行顶必须在 1400 之上。
+             and n.bounds[1] < 1400]
     # 🔴 2026-11-10 §111（P0 误发）：同一行的「昵称 / 相同点：xxx / Ta距离Nkm」三个文本
     #   节点全部满足上面的筛选条件 → 被当成 3 个人 → 每个都点同一行、各发一条开场白
     #   （实测 16:35 给「陈陈星」连发 3 条：「我这边刚忙完…」「我可以先讲讲我自己…」
