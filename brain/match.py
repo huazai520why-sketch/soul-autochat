@@ -986,12 +986,26 @@ def start_match(actor, max_wait=25):
         # 🔴 2026-11-26 夜修（P0 续）：卡片容器中心 (237,310) 是空白区，点了不触发；
         #   真实按钮是「开始匹配」文本 (61,394,197,447)，中心 (129,420)。
         #   `snap.hit()` 只会返回整张卡的 ratioContainer，必须用 find_one 拿文本节点。
+        # 🔴 2026-12-02 实测：新版星球页**已无「开始匹配」文案**（全页搜不到），
+        #   按钮文案改成了「灵魂匹配」本身：文本 (70,411,190,446)，
+        #   与旧版「开始匹配」(61,394,197,447) 几乎同一位置，仍在卡片上半部。
+        #   卡片中心 (237,527) 按 11-26 的实测是空白区，所以必须点文本位置。
         _btn = snap.find_one(text="开始匹配")
-        if _btn is not None:
-            n = _btn
-            log.warning("灵魂匹配卡片无剩余次数文案（新版UI）→ 改点「开始匹配」按钮 %s", n.bounds)
+        if _btn is None:
+            _btn = snap.find_one(text="灵魂匹配")
+        if _btn is not None and entry is not None:
+            _ex1, _ey1, _ex2, _ey2 = entry.bounds
+            _bx, _by = _btn.center
+            if _ex1 <= _bx <= _ex2 and _ey1 <= _by <= _ey2:
+                n = _btn
+                log.warning("灵魂匹配卡片无剩余次数文案（新版UI）→ 点卡片内按钮 %s", n.bounds)
+            else:
+                log.warning("灵魂匹配卡片无剩余次数文案（新版UI）"
+                            "→ 命中按钮 %s 不在卡片 %s 内，退回点卡片 %s",
+                            _btn.bounds, entry.bounds, n.bounds)
         else:
-            log.warning("灵魂匹配卡片无剩余次数文案（新版UI）→ 未找到「开始匹配」按钮，退回点卡片 %s", n.bounds)
+            log.warning("灵魂匹配卡片无剩余次数文案（新版UI）"
+                        "→ 卡片内找不到按钮，退回点卡片 %s", n.bounds)
     log.info("点灵魂匹配 %s，今日剩余=%s", n.bounds, remain if remain is not None else "未知")
 
     before = snap.signature()
@@ -1267,6 +1281,17 @@ def has_card(snap):
     if "匹配度" in txt:
         return True
     if "Ta的引力签" in txt or "Ta的星座" in txt:
+        return True
+    # 🔴 2026-12-02 实测（新版匹配卡）：旧的「匹配度 N%」整块**没了**，
+    #   改成「Ta是你今天的幸运星座 xxx 座」+「共同点：xxx」+ 右侧「看主页」。
+    #   而 start_match 的成功判据是
+    #       sig 变了 and (pg==chat or 有输入框) and has_card(s)
+    #   → has_card 恒 False → 明明匹配成功、已经进了会话页，也判「未进入新匹配会话」
+    #   → 上层记失败、下一轮再点，**额度照扣、会话却没接上**
+    #   （§86 晨检「11 次点击今日剩余 55→47，每次 -1 但 0 个新会话」的真因之一）。
+    if "Ta是你今天的幸运星座" in txt:
+        return True
+    if "共同点" in txt and "看主页" in txt:
         return True
     return False
 
