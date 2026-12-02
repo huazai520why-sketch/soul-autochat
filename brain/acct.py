@@ -66,7 +66,12 @@ def _switch_backoff_left():
         t = float(d.get("last_switch_try") or 0)
         if not t:
             return 0.0
-        return max(0.0, FORCE_RETRY_GAP_MIN - (time.time() - t) / 60.0)
+        # 2026-12-01 夜修（P1 切号失败风暴）：固定 30min 退避导致「回不到自己页」
+        #   连续失败 12 次/6.5h，每次都重走 nav 8 次 + am start/重启 App。
+        #   改为按连续失败次数指数退避（30→60→120→240 封顶），成功即清零。
+        n = int(d.get("fail_n") or 0)
+        gap = min(FORCE_RETRY_GAP_MIN * (2 ** max(0, n - 1)), 240)
+        return max(0.0, gap - (time.time() - t) / 60.0)
     except Exception:
         return 0.0
 
@@ -466,11 +471,14 @@ def maybe_switch(actor, dev, db, st, force_quota=False):
     ok, why = switch_account(actor, dev)
     if ok:
         d = _load()
+        _prev_uid_sw = str(d.get("cur_uid") or "")
+        _target_uid_sw = str(d.get("last_switch_to_uid") or "")
         d["last_switch"] = time.time()
-        d["prev_uid"] = d.get("cur_uid")
+        d["prev_uid"] = _prev_uid_sw
         d["online_since"] = time.time()     # 新号重新计时
         d["dry_since"] = 0
         d["last_switch_try"] = 0            # 成功 → 清掉失败退避
+        d["fail_n"] = 0                     # 成功 → 清零连续失败计数
         _save(d)
         # 2026-11-19 修复 FLOW-17：切号成功后补调 note_online(新uid)，确保
         #   cur_uid/online_since 重算。原来只手写 online_since，若某轮漏写，
@@ -478,13 +486,18 @@ def maybe_switch(actor, dev, db, st, force_quota=False):
         #   → 立刻再触发强制切号（切号风暴/退避）。note_online 内部只在
         #   cur_uid 变化时重置，与上面手写不冲突（幂等）。
         try:
-            note_online(d.get("cur_uid"))
+            note_online(_target_uid_sw or _prev_uid_sw)
         except Exception as _e:
             log.debug("切号后重置在线计时异常（不影响切号）: %r", _e)
         # 🔴 2026-11-15（P1-B7）：切号成功记录 switch_from/switch_to/switch_ts，
         #   供 _target_cool_left 做「切走后 4h 不切回该号」判定（maybe/force 同接）。
         try:
-            _note_switch(d.get("prev_uid"), d.get("cur_uid"))
+            # 2026-12-01 夜修（P1 切号冷却记错目标）：switch_from 必须是切号前的
+            #   旧号，switch_to 必须是切到的目标号。原实现两个都从切号前的 d 里取，
+            #   实测 switch_book: switch_from=402857053, switch_to=402857053 →
+            #   _switch_cool_blocked 永远不命中（当前 966 != switch_to 402）→
+            #   「4h 内不切回刚离开的号」保护完全失效。
+            _note_switch(_prev_uid_sw, _target_uid_sw or _load().get("cur_uid"))
         except Exception as _e:
             log.debug("记切号冷却异常（不影响切号）: %r", _e)
         st["dry_since"] = 0
@@ -495,8 +508,12 @@ def maybe_switch(actor, dev, db, st, force_quota=False):
         #   （实测 02:06~02:12 连续 3 次尝试全失败，每轮白烧）。
         d = _load()
         d["last_switch_try"] = time.time()
+        d["fail_n"] = int(d.get("fail_n") or 0) + 1
         _save(d)
-        log.warning("切号失败（%s）→ 退避 %d 分钟内不再试", why, FORCE_RETRY_GAP_MIN)
+        _n = int(d.get("fail_n") or 0)
+        _gap = min(FORCE_RETRY_GAP_MIN * (2 ** max(0, _n - 1)), 240)
+        log.warning("切号失败（%s）→ 退避 %d 分钟内不再试（连续失败 %d 次）",
+                    why, _gap, _n)
     return ok, why
 
 
@@ -526,22 +543,30 @@ def force_switch_if_due(actor, dev, db, st):
     ok, why = switch_account(actor, dev)
     if ok:
         d = _load()
+        _prev_uid_sw = str(d.get("cur_uid") or "")
+        _target_uid_sw = str(d.get("last_switch_to_uid") or "")
         d["last_switch"] = time.time()
-        d["prev_uid"] = d.get("cur_uid")
+        d["prev_uid"] = _prev_uid_sw
         d["online_since"] = time.time()     # 新号重新计时
         d["dry_since"] = 0
         d["last_switch_try"] = 0            # 成功 → 清掉失败退避
+        d["fail_n"] = 0                     # 成功 → 清零连续失败计数
         _save(d)
         # 2026-11-19 修复 FLOW-17：同 maybe_switch，补调 note_online(新uid)
         #   确保 force 分支切号成功后 online_since 也被重算（防切号风暴）。
         try:
-            note_online(d.get("cur_uid"))
+            note_online(_target_uid_sw or _prev_uid_sw)
         except Exception as _e:
             log.debug("切号后重置在线计时异常（不影响切号）: %r", _e)
         # 🔴 2026-11-15（P1-B7）：切号成功记录 switch_from/switch_to/switch_ts，
         #   供 _target_cool_left 做「切走后 4h 不切回该号」判定（maybe/force 同接）。
         try:
-            _note_switch(d.get("prev_uid"), d.get("cur_uid"))
+            # 2026-12-01 夜修（P1 切号冷却记错目标）：switch_from 必须是切号前的
+            #   旧号，switch_to 必须是切到的目标号。原实现两个都从切号前的 d 里取，
+            #   实测 switch_book: switch_from=402857053, switch_to=402857053 →
+            #   _switch_cool_blocked 永远不命中（当前 966 != switch_to 402）→
+            #   「4h 内不切回刚离开的号」保护完全失效。
+            _note_switch(_prev_uid_sw, _target_uid_sw or _load().get("cur_uid"))
         except Exception as _e:
             log.debug("记切号冷却异常（不影响切号）: %r", _e)
         st["dry_since"] = 0
@@ -552,16 +577,257 @@ def force_switch_if_due(actor, dev, db, st):
         #   （实测 02:06~02:12 连续 3 次尝试全失败，每轮白烧）。
         d = _load()
         d["last_switch_try"] = time.time()
+        d["fail_n"] = int(d.get("fail_n") or 0) + 1
         _save(d)
-        log.warning("切号失败（%s）→ 退避 %d 分钟内不再试", why, FORCE_RETRY_GAP_MIN)
+        _n = int(d.get("fail_n") or 0)
+        _gap = min(FORCE_RETRY_GAP_MIN * (2 ** max(0, _n - 1)), 240)
+        log.warning("切号失败（%s）→ 退避 %d 分钟内不再试（连续失败 %d 次）",
+                    why, _gap, _n)
     return ok, why
+
+
+# ════════════════════════════════════════════════════════════════════
+# 切号 UI 适配（2026-12-02 实测新版客户端）
+#
+# 旧路径（≤2026-11）：自己页左上「切换用户」图标 → 半屏弹窗面板
+# 新路径（2026-12-02）：自己页左上「侧边栏」→ 抽屉 → 「切换账号」→ 整页列表
+#
+# 实测证据（19:00 往返切号两次，uid 均正确变化）：
+#   抬头仰望星空 = 96691646
+#   离殇描绘未来时光 = 402857053
+#   「自己」页左上图标 desc='侧边栏' bounds=[24,62][84,122]
+#   抽屉「切换账号」TextView [120,955][240,996]，可点父 ViewGroup [32,925][740,1025]
+#   切号页：标题「切换账号」+ 账号行 LinearLayout[32,149][900,278] +
+#           添加账号行 LinearLayout[32,407][900,536]
+#   back 栈：切号页 → 抽屉 → 自己页（不会退出 App）
+# ════════════════════════════════════════════════════════════════════
+
+# 账号行几何特征（新旧 UI 通用）：宽 > 700、行高 100~200
+ROW_MIN_W = 700
+ROW_MIN_H = 100
+ROW_MAX_H = 200
+
+
+def _switch_page_texts(snap):
+    try:
+        return "\n".join(snap.texts())
+    except Exception:
+        return ""
+
+
+def _in_switch_page(snap):
+    """是否在「切换账号」整页。
+
+    必须「切换账号」+「添加账号」同时出现：抽屉里也有「切换账号」字样，
+    但抽屉没有「添加账号」→ 用后者区分，避免把抽屉误判成切号页。
+    """
+    t = _switch_page_texts(snap)
+    return ("切换账号" in t) and ("添加账号" in t)
+
+
+def _drawer_open(snap):
+    """抽屉（侧边栏）是否开着。"""
+    t = _switch_page_texts(snap)
+    if "添加账号" in t:
+        return False
+    return ("切换账号" in t) and ("消息中心" in t or "设置" in t)
+
+
+def _row_texts(snap, row):
+    """把行容器内的全部文字拼出来，作为该行的真实标签。
+
+    🔴 2026-12-02 关键修复：新 UI 的账号行是裸 LinearLayout，自身
+       text/desc 都是空串 → Node.label == ""，旧写法
+           "添加账号" not in (r.label or "")
+       **永远成立**，过滤完全失效 → 「添加账号」会被当成候选账号点进去，
+       跳转登录页、整轮切号白费。这里按几何包含把子节点文字聚起来。
+    """
+    x1, y1, x2, y2 = row.bounds
+    out = []
+    for n in snap.nodes:
+        t = (n.text or n.desc or "").strip()
+        if not t:
+            continue
+        cx, cy = n.center
+        if x1 <= cx <= x2 and y1 <= cy <= y2:
+            out.append(t)
+    return " ".join(out)
+
+
+def _collect_rows(snap):
+    """收集切号页上的候选行，返回 (账号行, 被排除的非账号行)。"""
+    allrows = [x for x in snap.nodes
+               if x.clickable and x.visible
+               and (x.bounds[2] - x.bounds[0]) > ROW_MIN_W
+               and ROW_MIN_H <= (x.bounds[3] - x.bounds[1]) <= ROW_MAX_H]
+    allrows.sort(key=lambda x: x.bounds[1])
+    keep, skip = [], []
+    for r in allrows:
+        txt = _row_texts(snap, r)
+        if "添加账号" in txt or "管理" == txt.strip():
+            skip.append((r.bounds, txt))
+            continue
+        keep.append(r)
+    return keep, skip
+
+
+def _drawer_nick(snap):
+    """从抽屉顶部「HI {昵称}」取当前账号昵称。
+
+    🔴 2026-12-02：切号页的账号行 label 为空、也没有 checked/selected 标记
+       （对勾是纯图片，a11y 拿不到），所以没法用 uid 定位「自己所在行」
+       —— 旧逻辑 `before in r.label` 在新 UI 上永远不命中。
+       唯一稳定的线索是抽屉顶部那行「HI xxx」。
+    """
+    for n in snap.nodes:
+        t = (n.text or "").strip()
+        if t.startswith("HI ") and len(t) > 3:
+            return t[3:].strip()
+    return ""
+
+
+def _current_row_index(snap, rows):
+    """用 iv_selected 对勾定位「当前账号」所在行的下标，找不到返回 -1。
+
+    🔴 2026-12-02 实测（最可靠的一条线索）：切号页里**只有当前账号那行**
+       有 iv_selected 这个 ImageView（[840,195][868,215]）。
+       checked / selected 属性全是 false —— 对勾是纯图片，只能认 resource-id。
+       比「抽屉昵称」稳（昵称偶尔因抽屉动画没渲染出来）也比 uid 稳
+       （新 UI 行 label 为空，uid 根本匹配不上）。
+    """
+    for n in snap.nodes:
+        if "iv_selected" not in (n.res_id or ""):
+            continue
+        cy = n.center[1]
+        for i, r in enumerate(rows):
+            if r.bounds[1] <= cy <= r.bounds[3]:
+                return i
+    return -1
+
+
+def _open_switch_page(actor, tries=3, ctx=None):
+    """从「自己」页打开「切换账号」整页。返回 (snap, ok, why)。
+
+    ctx 若给出 dict，抽屉里读到的当前昵称会写入 ctx["nick"]，
+    供调用方在切号页排除「自己所在行」。
+    """
+    for _ in range(tries):
+        snap = actor.snap(force=True)
+
+        if _in_switch_page(snap):
+            return snap, True, "已在切号页"
+
+        # 抽屉误留（上一轮失败退出）→ 先 back 收起，避免状态错乱
+        if _drawer_open(snap):
+            log.info("检测到抽屉仍开着 → back 收起")
+            try:
+                actor.hand.back(settle=1.0, force=True)
+            except Exception:
+                pass
+            snap = actor.snap(force=True)
+
+        # ① 侧边栏入口：先认 desc，再退左上角可点节点
+        n = snap.hit(desc="侧边栏")
+        if n is None:
+            cands = [x for x in snap.nodes
+                     if x.clickable and x.visible
+                     and x.center[1] < 160 and x.center[0] < 160]
+            if cands:
+                cands.sort(key=lambda x: x.center[1] * 1000 + x.center[0])
+                n = cands[0]
+        if n is None:
+            return snap, False, "找不到侧边栏入口(desc=侧边栏)"
+
+        log.info("点侧边栏入口 %s", n.bounds)
+        actor.hand.tap_node(n, settle=1.8)
+
+        # ② 抽屉里点「切换账号」（文字节点不可点，hit() 会拿到可点父容器）
+        tapped = False
+        for _w in range(4):
+            s = actor.snap(force=True)
+            if _in_switch_page(s):
+                return s, True, "已进切号页"
+            if ctx is not None and not ctx.get("nick"):
+                _nk = _drawer_nick(s)
+                if _nk:
+                    ctx["nick"] = _nk
+                    log.info("抽屉读到当前昵称 %r", _nk)
+            t = s.hit(text="切换账号") or s.hit(desc="切换账号")
+            if t is not None:
+                log.info("点抽屉「切换账号」%s", t.bounds)
+                actor.hand.tap_node(t, settle=2.0)
+                tapped = True
+                break
+            time.sleep(1.0)
+
+        if not tapped:
+            # 抽屉没出来（多半是广告弹窗盖住）→ 清一轮再重试
+            log.warning("抽屉里没找到「切换账号」→ 尝试清弹窗后重试")
+            try:
+                from brain.search import dismiss_popups
+                dismiss_popups(actor, tries=1)
+            except Exception:
+                pass
+            time.sleep(0.8)
+            continue
+
+        # ③ 等整页出现
+        for _w in range(4):
+            s = actor.snap(force=True)
+            if _in_switch_page(s):
+                return s, True, "已进切号页"
+            time.sleep(1.2)
+        log.warning("点了「切换账号」但没进切号页（标题/添加账号都看不到）")
+
+    return actor.snap(force=True), False, "切号页打不开"
+
+
+def _dismiss_after_switch(actor, tries=2):
+    """切号落地后清掉新号引导弹窗。
+
+    🔴 2026-12-02 实测：第一次切到某个号会弹整屏「Soul未成年模式」引导
+       （底部按钮「我知道了」），另有「奇遇铃」广告弹窗随机出现。
+       不清掉的话后续 snap 全是弹窗文字 → 「自己」页判断失败 →
+       to_tab 反复重试，整轮空烧。
+    """
+    closed = 0
+    for _ in range(tries):
+        try:
+            s = actor.snap(force=True)
+        except Exception:
+            break
+        t = _switch_page_texts(s)
+        hit = None
+        if "未成年模式" in t:
+            hit = s.hit(text="我知道了") or s.hit(desc="我知道了")
+            if hit is not None:
+                log.info("[切号] 关闭「未成年模式」引导 %s", hit.bounds)
+        try:
+            from brain.search import dismiss_popups
+            _c = dismiss_popups(actor, tries=1)
+            closed += int(_c or 0)
+        except Exception:
+            pass
+        if hit is None:
+            break
+        try:
+            actor.hand.tap_node(hit, settle=1.5)
+            closed += 1
+        except Exception as e:
+            log.warning("[切号] 点「我知道了」异常: %r", e)
+            break
+    return closed
 
 
 def switch_account(actor, dev):
     """切到另一个账号（UI）。返回 (ok, why)。
 
-    实测路径（2026-11-02）：
-      「自己」页 → 左上「切换用户」图标 → 面板里点另一个账号行 → 落点还是「自己」页。
+    实测路径（2026-12-02 新版客户端，往返切号两次 uid 均正确变化）：
+      「自己」页 → 左上「侧边栏」(desc='侧边栏'，中心 54,92) → 抽屉
+                → 抽屉里「切换账号」行 → 「切换账号」整页 → 点目标账号行
+                → 落回「自己」页（toast「已切换至账号XXX」）
+    🔴 旧版（≤2026-11）是左上「切换用户」图标直接弹半屏面板；2026-12-02 实测
+       该 desc 与入口都已不存在，排障别再照旧路径找。
     ⚠️ 必须**先滑到顶部**再点：页面滚动时节点坐标会偏 40+ px，会点到「装扮中心」。
     """
     from brain import nav
@@ -576,42 +842,21 @@ def switch_account(actor, dev):
         for _ in range(3):
             actor.hand.swipe(450, 400, 450, 1300, duration=0.18, settle=0.5)
 
-        snap = actor.snap(force=True)
-        n = snap.hit(desc="切换用户") or snap.hit(text="切换用户")
-        if n is None:
-            # 兜底：左上角那个图标（实测中心 62,98）
-            cands = [x for x in snap.nodes
-                     if x.clickable and x.center[1] < 160 and x.center[0] < 160]
-            n = cands[0] if cands else None
-        if n is None:
-            log.warning("找不到「切换用户」入口")
-            return False, "找不到切换用户入口"
+        # 🔴 2026-12-02 新版 UI：入口改成「侧边栏 → 切换账号」两跳整页。
+        #   旧 desc「切换用户」在新版已不存在，见文件上方 HELPERS 区的实测记录。
+        #   _ctx 收集抽屉里读到的当前昵称，用于在切号页排除「自己所在行」。
+        _ctx = {"nick": ""}
+        s, _ok, _why = _open_switch_page(actor, ctx=_ctx)
+        if not _ok:
+            log.warning("打不开切号页：%s", _why)
+            return False, _why
 
-        log.info("点切换用户 %s", n.bounds)
-        actor.hand.tap_node(n, settle=2.0)
-
-        # 🔴 2026-11-08 21:3x（实测：面板其实开了，是判定太急）：
-        #   点完「切换用户」后旧代码只 snap 一次；设备慢一点（dump 0.5~2s）
-        #   就会拿到上一帧 → 误报「账号面板没打开」→ 直接放弃切号。
-        #   实测手动点同一个入口 1.5s 后就能看到「切换账号 / 添加账号」。
-        #   改成最多轮询 4 次（每次 1.2s）。
-        s = actor.snap(force=True)
-        for _w in range(4):
-            if "添加账号" in "\n".join(s.texts()):
-                break
-            time.sleep(1.2)
-            s = actor.snap(force=True)
-        if "添加账号" not in "\n".join(s.texts()):
-            log.warning("账号面板没打开（轮询 4 次仍未出现「添加账号」）")
-            return False, "账号面板没打开"
-
-        rows = [x for x in s.nodes
-                if x.clickable and x.visible
-                and (x.bounds[2] - x.bounds[0]) > 700
-                and 100 <= (x.bounds[3] - x.bounds[1]) <= 200]
-        rows.sort(key=lambda x: x.bounds[1])
+        rows, _skipped = _collect_rows(s)
+        if _skipped:
+            log.info("排除非账号行 %d 个（添加账号/管理）", len(_skipped))
         if len(rows) < 2:
-            return False, "面板里只有一个账号（没号可切）"
+            log.warning("切号页只有 %d 个账号行（含当前号）→ 没号可切", len(rows))
+            return False, "切号页里只有一个账号（没号可切）"
 
         # 🔴 不能靠「当前账号在第一行」这种硬假设 —— 切错号代价太大。
         #    做法：先记下当前 uid，切完再读一次 uid 对比；没变就换另一个账号行再试。
@@ -631,16 +876,26 @@ def switch_account(actor, dev):
 
         before = _read_uid()
 
+        # 2026-12-01 夜修：切号成功只记「目标 uid」，**不在这里改 cur_uid**。
+        #   上层要用切号前的 cur_uid 当 switch_from；若此处先改，switch_from 也会
+        #   变成新号 → 4h「不切回刚离开的号」保护失效（实测两值都被记成 402）。
+        def _note_target(uid):
+            try:
+                _b = _load()
+                _b["last_switch_to_uid"] = str(uid or "")
+                _save(_b)
+            except Exception as _e:
+                log.debug("记切号目标异常（不影响切号）: %r", _e)
+
         # 候选账号行（排除「添加账号」）
+        # 🔴 2026-12-02：新 UI 行容器 label 为空，必须用行内文字判断，
+        #   旧的 `"添加账号" not in r.label` 对空 label 恒成立 = 没过滤。
         def _cand_rows(sn):
-            _rows = [x for x in sn.nodes
-                     if x.clickable and x.visible
-                     and (x.bounds[2] - x.bounds[0]) > 700
-                     and 100 <= (x.bounds[3] - x.bounds[1]) <= 200]
-            _rows.sort(key=lambda x: x.bounds[1])
-            _cand = [r for r in _rows if "添加账号" not in (r.label or "")
-                     and "添加账号" not in (r.desc or "")]
-            return _cand or _rows
+            _rows, _sk = _collect_rows(sn)
+            if _sk:
+                log.info("  行过滤排除 %d 个（%s）",
+                         len(_sk), " / ".join(t[:10] for _b, t in _sk[:3]))
+            return _rows
 
         # 🔴 2026-11-10（P0 修复）：原来 range(2) —— 面板里有 3 个账号时，
         #   第 3 个候选**永远点不到**（见 SWITCH_MAX_TRY 注释里的夜间实测）。
@@ -657,32 +912,22 @@ def switch_account(actor, dev):
             if attempt == 0:
                 s = actor.snap(force=True)
             else:
+                # 🔴 2026-12-02：新版点账号行后是**整页跳转**，失败后可能还停在
+                #   切号页 → 先 back 退出（back 一次回抽屉、再 back 回自己页），
+                #   再由 to_tab 兜底，避免 to_tab 在切号页上拿不到底栏而空转。
+                try:
+                    if _in_switch_page(actor.snap(force=True)):
+                        actor.hand.back(settle=1.2, force=True)
+                except Exception:
+                    pass
                 snap, pg = nav.to_tab(actor, "自己")
                 if pg != "me":
                     return False, "回不到自己页(%s)" % pg
                 for _ in range(3):
                     actor.hand.swipe(450, 400, 450, 1300, duration=0.18, settle=0.5)
-                # 🔴 2026-11-08 03:45 修复：attempt-1 原来找不到「切换用户」就直接放弃，
-                #    但 attempt-0 有「左上角图标」兜底而 attempt-1 没有 —— 不对称。
-                #    实测第一次切换就是死在这里（面板关了、入口还在原位）。
-                #    现在补上同样的兜底 + 重试两次。
-                _n = None
-                for _try in range(2):
-                    snap = actor.snap(force=True)
-                    _n = snap.hit(desc="切换用户") or snap.hit(text="切换用户")
-                    if _n is None:
-                        _cands = [x for x in snap.nodes
-                                  if x.clickable and x.center[1] < 160 and x.center[0] < 160]
-                        _n = _cands[0] if _cands else None
-                    if _n is not None:
-                        break
-                    time.sleep(2.0)
-                if _n is None:
-                    return False, "找不到切换用户入口"
-                actor.hand.tap_node(_n, settle=2.0)
-                s = actor.snap(force=True)
-                if "添加账号" not in "\n".join(s.texts()):
-                    return False, "账号面板没打开"
+                s, _ok2, _why2 = _open_switch_page(actor, ctx=_ctx)
+                if not _ok2:
+                    return False, _why2
                 # 2026-11-19 修复 FLOW-16：重开面板后重读当前 uid 作 before，
                 #   保证本轮排除与前后对比都基于最新 uid（attempt>=1 原来不刷新）。
                 _cur = _read_uid()
@@ -708,7 +953,26 @@ def switch_account(actor, dev):
             #   定位不到（uid 缺失/面板无匹配）就退回旧行为（第一行视为当前号），
             #   与旧逻辑兼容。
             cand_idx = -1
-            if before:
+            # ① 最可靠：当前号那行有 iv_selected 对勾（纯图片，只能认 resource-id）
+            cand_idx = _current_row_index(s, cand)
+            if cand_idx >= 0:
+                log.info("对勾(iv_selected)定位当前号在第 %d 行 → 排除该行",
+                         cand_idx + 1)
+            # ② 兜底：抽屉里读到的昵称，匹配行内文字
+            #   （🔴 新 UI 行 label 为空 → uid 永远匹配不上，旧逻辑只能「跳过第 1 行」，
+            #     当前号恰在第 2 行时会先点自己白烧一轮，实测 41.2s vs 25.0s）
+            if cand_idx < 0:
+                _nick = (_ctx.get("nick") or "").strip()
+                if _nick:
+                    for _i, _r in enumerate(cand):
+                        if _nick in _row_texts(s, _r):
+                            cand_idx = _i
+                            break
+                    if cand_idx >= 0:
+                        log.info("昵称「%s」定位当前号在第 %d 行 → 排除该行",
+                                 _nick, cand_idx + 1)
+            # ③ 退路：旧版面板（行 label 里带 uid）
+            if cand_idx < 0 and before:
                 for _i, _r in enumerate(cand):
                     _lbl = ((_r.label or "") + " " + (_r.desc or ""))
                     if before in _lbl:
@@ -764,6 +1028,9 @@ def switch_account(actor, dev):
                         time.sleep(1.5)
                 if before and after and after != before:
                     log.info("✓ 切号成功：%s -> %s", before, after)
+                    _note_target(after)
+                    # 新号首次切到会弹「未成年模式」引导，必须清掉再返回
+                    _dismiss_after_switch(actor)
                     return True, "已切号 %s -> %s" % (before, after)
                 if not before and pg2 == "me":
                     # 🔴 2026-11-14（F08）：切号前就读不到 uid（before 空）时，
@@ -773,6 +1040,8 @@ def switch_account(actor, dev):
                     #    也读到非空 uid（after != ""）才放行，否则判失败走退避。
                     if after:
                         log.info("✓ 切号后回到自己页（uid 校验: %s -> %s）", before, after)
+                        _note_target(after)
+                        _dismiss_after_switch(actor)
                         return True, "已切号 %s -> %s" % (before, after)
                     log.warning("   切号前 uid 读不到且切号后仍读不到 → 无法校验，"
                                 "判失败（fail-closed）")
