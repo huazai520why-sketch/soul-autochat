@@ -993,8 +993,8 @@ def start_match(actor, max_wait=25):
         _btn = snap.find_one(text="开始匹配")
         if _btn is None:
             _btn = snap.find_one(text="灵魂匹配")
-        if _btn is not None and entry is not None:
-            _ex1, _ey1, _ex2, _ey2 = entry.bounds
+        if _btn is not None and n is not None:
+            _ex1, _ey1, _ex2, _ey2 = n.bounds
             _bx, _by = _btn.center
             if _ex1 <= _bx <= _ex2 and _ey1 <= _by <= _ey2:
                 n = _btn
@@ -1002,7 +1002,7 @@ def start_match(actor, max_wait=25):
             else:
                 log.warning("灵魂匹配卡片无剩余次数文案（新版UI）"
                             "→ 命中按钮 %s 不在卡片 %s 内，退回点卡片 %s",
-                            _btn.bounds, entry.bounds, n.bounds)
+                            _btn.bounds, n.bounds, n.bounds)
         else:
             log.warning("灵魂匹配卡片无剩余次数文案（新版UI）"
                         "→ 卡片内找不到按钮，退回点卡片 %s", n.bounds)
